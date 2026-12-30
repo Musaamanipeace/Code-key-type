@@ -30,6 +30,16 @@ class KeyboardService : InputMethodService() {
         board?.refresh()
     }
 
+    private val packs = HashMap<String, List<String>>()
+
+    fun lang() = store.getString("lang", "en")!!
+
+    fun words(): List<String> = packs.getOrPut(lang()) {
+        val json = assets.open("${lang()}.json").bufferedReader().use { it.readText() }
+        val list = org.json.JSONObject(json).getJSONArray("words")
+        List(list.length()) { list.getString(it) }
+    }
+
     private fun before(n: Int) = currentInputConnection?.getTextBeforeCursor(n, 0)?.toString() ?: ""
 
     fun prefix(): String = before(30).takeLastWhile { it.isLetter() || it == '\'' }
@@ -39,7 +49,7 @@ class KeyboardService : InputMethodService() {
     fun suggestions(): List<String> {
         val p = prefix().lowercase()
         if (secret || p.isEmpty()) return emptyList()
-        return (learned() + WORDS).distinct().filter { it.startsWith(p) && it != p }.take(2)
+        return (learned() + words()).distinct().filter { it.startsWith(p) && it != p }.take(3)
     }
 
     fun learned(): List<String> = store.getString("words", "")!!.split(" ").filter { it.isNotEmpty() }
@@ -92,6 +102,31 @@ class KeyboardService : InputMethodService() {
     }
 
     fun menu(id: Int) { currentInputConnection?.performContextMenuAction(id) }
+
+    fun cursorTo(toEnd: Boolean) {
+        val text = currentInputConnection?.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text
+        val at = if (toEnd) text?.length ?: return else 0
+        currentInputConnection?.setSelection(at, at)
+    }
+
+    fun word(code: Int) = ctrlKey(code)
+
+    private fun ctrlKey(code: Int) {
+        val meta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+            currentInputConnection?.sendKeyEvent(KeyEvent(0, 0, action, code, 0, meta))
+    }
+
+    override fun onComputeInsets(out: Insets) {
+        super.onComputeInsets(out)
+        val view = board ?: return
+        if (!view.floating()) return
+        val full = window.window?.decorView?.height ?: return
+        out.contentTopInsets = full
+        out.visibleTopInsets = full
+        out.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        out.touchableRegion.set(view.panelOnScreen())
+    }
 
     fun paste() {
         val clip: ClipData? = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip

@@ -9,7 +9,7 @@ import android.view.View
 import kotlin.math.abs
 import kotlin.math.hypot
 
-private class Key(val label: String, val weight: Float = 1f, val run: () -> Unit) { val box = RectF() }
+private class Key(val label: String, val weight: Float = 1f, val on: Boolean = false, val run: () -> Unit) { val box = RectF() }
 
 @SuppressLint("ViewConstructor")
 class KeyboardView(private val ime: KeyboardService) : View(ime) {
@@ -22,9 +22,18 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
     private var lastShift = 0L
     private var tools = false
     private var dev = false
-    private var move = false
+    private var settings = false
     private var ctrl = false
     private var secret = false
+    private var grab = 0 // 1 moving, 2 resizing
+    private val panel = RectF()
+    private val night = resources.configuration.uiMode and 48 == 32
+    private fun hex(light: String, dark: String) = Color.parseColor(if (night) dark else light)
+    private val cBg = hex("#E7EDF3", "#131D2A")
+    private val cKey = hex("#F7F9FC", "#1E2B3C")
+    private val cTint = hex("#E8EFF6", "#1C2939")
+    private val cText = hex("#16222F", "#E6EDF5")
+    private val cAccent = hex("#335C81", "#3B6E9C")
     private var swiped = listOf<String>()
     private var swipedLength = 0
 
@@ -32,6 +41,7 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
     private var startX = 0f
     private var startY = 0f
     private var lastX = 0f
+    private var lastY = 0f
     private var dragged = false
     private val path = mutableListOf<PointF>()
 
@@ -40,9 +50,14 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
     }
 
     private fun num(name: String, default: Int) = store.getInt(name, default)
-    private fun bump(name: String, default: Int, by: Int, min: Int, max: Int) {
-        store.edit().putInt(name, (num(name, default) + by).coerceIn(min, max)).apply()
-        build()
+    private fun on(name: String) = store.getBoolean(name, name != "float")
+    private fun save(name: String, value: Int) { store.edit().putInt(name, value).apply(); build() }
+    private fun flip(name: String) { store.edit().putBoolean(name, !on(name)).apply(); build() }
+    fun floating() = on("float")
+
+    fun panelOnScreen(): android.graphics.Rect {
+        val at = IntArray(2); getLocationInWindow(at)
+        return android.graphics.Rect().also { panel.roundOut(it); it.offset(at[0], at[1]) }
     }
 
     init { build() }
@@ -63,53 +78,73 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
         build()
     }
 
-    private fun topBar(): List<Key> {
-        if (move) return listOf(
-            Key("Short") { bump("h", 48, -4, 40, 64) }, Key("Tall") { bump("h", 48, 4, 40, 64) },
-            Key("Thin") { bump("w", 100, -5, 75, 100) }, Key("Wide") { bump("w", 100, 5, 75, 100) },
-            Key("◀") { bump("x", 50, -25, 0, 100) }, Key("▶") { bump("x", 50, 25, 0, 100) },
-            Key("▲") { bump("y", 0, 24, 0, 240) }, Key("▼") { bump("y", 0, -24, 0, 240) },
-            Key("Done") { move = false; build() })
-        if (tools) return listOf(
-            Key("All") { ime.menu(android.R.id.selectAll) }, Key("Copy") { ime.menu(android.R.id.copy) },
-            Key("Paste") { ime.paste() }, Key("Undo") { ime.menu(android.R.id.undo) },
-            Key("Dev") { dev = !dev; tools = false; build() },
-            Key("Move") { move = true; tools = false; build() },
-            Key(if (store.getBoolean("swipe", true)) "Swipe ✓" else "Swipe") {
-                store.edit().putBoolean("swipe", !store.getBoolean("swipe", true)).apply(); build()
-            },
-            Key("✕") { tools = false; build() })
+    private fun toolbar() = listOf(
+        Key("Tools", on = tools) { tools = !tools; settings = false; build() },
+        Key("Dev", on = dev) { dev = !dev; ctrl = false; build() },
+        Key("Suggest", on = on("suggest")) { flip("suggest") },
+        Key("Settings", on = settings) { settings = !settings; tools = false; build() },
+        Key("Float", on = floating()) { flip("float") },
+        Key("⌄") { ime.requestHideSelf(0) })
+
+    private fun quickSettings(): List<List<Key>> {
+        fun height(name: String, v: Int) = Key(name, on = num("h", 48) == v) { save("h", v) }
+        fun language(name: String, v: String) = Key(name, on = ime.lang() == v) {
+            store.edit().putString("lang", v).apply(); swiped = emptyList(); build()
+        }
+        fun toggle(name: String, pref: String) = Key(name, on = on(pref)) { flip(pref) }
+        return listOf(
+            listOf(height("Compact", 44), height("Normal", 48), height("Tall", 54)),
+            listOf(language("English", "en"), language("Kiswahili", "sw")),
+            listOf(toggle("Numbers", "numbers"), toggle("Swipe type", "swipe"),
+                toggle("Swipe delete", "swipeDelete"), toggle("Haptics", "haptics")))
+    }
+
+    private fun toolRows(): List<List<Key>> {
+        fun press(code: Int): () -> Unit = { ime.key(code) }
+        return listOf(
+            listOf(Key("Paste") { ime.paste() },
+                Key("← Word") { ime.word(KeyEvent.KEYCODE_DPAD_LEFT) },
+                Key("Word →") { ime.word(KeyEvent.KEYCODE_DPAD_RIGHT) },
+                Key("‹", run = press(KeyEvent.KEYCODE_DPAD_LEFT)),
+                Key("›", run = press(KeyEvent.KEYCODE_DPAD_RIGHT))),
+            listOf(Key("Start") { ime.cursorTo(false) }, Key("End") { ime.cursorTo(true) },
+                Key("Select") { ime.menu(android.R.id.selectAll) },
+                Key("Undo") { ime.menu(android.R.id.undo) }, Key("Redo") { ime.menu(android.R.id.redo) },
+                Key("×") { tools = false; build() }))
+    }
+
+    private fun suggestionRow(): List<Key> {
         val found = if (swiped.isNotEmpty()) swiped else ime.suggestions()
         val length = if (swiped.isNotEmpty()) swipedLength else ime.prefix().length
-        val words = (0..1).map { i ->
+        return (0..2).map { i ->
             val word = found.getOrNull(i) ?: ""
-            Key(word, 3f) {
-                if (word.isNotEmpty()) { ime.choose(word, length); swiped = emptyList(); build() }
-            }
+            Key(word) { if (word.isNotEmpty()) { ime.choose(word, length); swiped = emptyList(); build() } }
         }
-        return words + Key("Tools") { tools = true; build() }
     }
 
     private fun build() {
-        val out = mutableListOf(topBar())
-        if (dev) {
-            out += listOf(
-                Key("Tab") { ime.key(KeyEvent.KEYCODE_TAB) }, Key("Esc") { ime.key(KeyEvent.KEYCODE_ESCAPE) },
-                Key(if (ctrl) "CTRL" else "Ctrl") { ctrl = !ctrl; build() },
-                Key("←") { ime.key(KeyEvent.KEYCODE_DPAD_LEFT) }, Key("↑") { ime.key(KeyEvent.KEYCODE_DPAD_UP) },
-                Key("↓") { ime.key(KeyEvent.KEYCODE_DPAD_DOWN) }, Key("→") { ime.key(KeyEvent.KEYCODE_DPAD_RIGHT) })
-            out += chars("{}[]<>=|_\\")
-        }
-        val shiftKey = Key(if (shift == 2) "⇪" else if (shift == 1) "⬆" else "⇧", 1.5f) {
+        val out = mutableListOf(toolbar())
+        if (settings) out += quickSettings()
+        if (tools) out += toolRows() else if (on("suggest")) out += suggestionRow()
+        val shiftKey = Key(if (shift == 2) "⇪" else "⇧", 1.5f, on = shift > 0) {
             val now = System.currentTimeMillis()
-            shift = if (shift == 2) 0 else if (now - lastShift < 380) 2 else if (shift == 1) 0 else 1
+            shift = if (now - lastShift < 380 && shift != 2) 2 else if (shift == 0) 1 else 0
             lastShift = now; build()
         }
         val back = Key("⌫", 1.5f) { ime.backspace(); swiped = emptyList() }
-        if (layer == 0) {
-            val case = { s: String -> if (shift > 0) s.uppercase() else s }
-            fun letters(s: String) = s.map { c -> Key(case(c.toString())) { put(c.toString()) } }
-            out += chars("1234567890")
+        if (dev) {
+            fun special(label: String, code: Int) = Key(label) { ime.key(code) }
+            out += listOf(special("Tab", KeyEvent.KEYCODE_TAB), special("Esc", KeyEvent.KEYCODE_ESCAPE),
+                Key("Ctrl", on = ctrl) { ctrl = !ctrl; build() },
+                special("←", KeyEvent.KEYCODE_DPAD_LEFT), special("↑", KeyEvent.KEYCODE_DPAD_UP),
+                special("↓", KeyEvent.KEYCODE_DPAD_DOWN), special("→", KeyEvent.KEYCODE_DPAD_RIGHT))
+            out += chars("{}[]()<>:;")
+            out += chars("~=/\\|_&'\"") + back
+        } else if (layer == 0) {
+            fun letters(s: String) = s.map { c ->
+                Key(if (shift > 0) c.uppercase() else c.toString()) { put(c.toString()) }
+            }
+            if (on("numbers")) out += chars("1234567890")
             out += letters("qwertyuiop")
             out += letters("asdfghjkl")
             out += listOf(shiftKey) + letters("zxcvbnm") + back
@@ -117,53 +152,82 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
             val more = layer == 2
             out += chars(if (more) "`~|\\{}[]<>" else "1234567890")
             out += chars(if (more) "^_=€£¥¢©®™" else "@#$%&-+()/")
-            val swap = Key(if (more) "?123" else "=\\<", 1.5f) { layer = if (more) 1 else 2; build() }
+            val swap = Key(if (more) "123" else "#+=", 1.5f) { layer = if (more) 1 else 2; build() }
             out += listOf(swap) + chars(if (more) "—–«»°¿¡" else "*\"':;!?") + back
         }
         out += listOf(
-            Key(if (layer == 0) "?123" else "ABC", 1.5f) { layer = if (layer == 0) 1 else 0; build() },
+            Key(if (dev || layer != 0) "ABC" else "!#1", 1.5f) {
+                if (dev) { dev = false; ctrl = false; layer = 0 } else layer = if (layer == 0) 1 else 0
+                build()
+            },
             Key(",") { put(",") },
-            Key("space", 5f) { ime.space(); swiped = emptyList(); build() },
+            Key(if (ime.lang() == "sw") "Kiswahili" else "English", 5f) { ime.space(); swiped = emptyList(); build() },
             Key(".") { put(".") },
-            Key("↵", 1.5f) { ime.enter() })
+            Key("↵", 1.5f, on = true) { ime.enter() })
         rows = out
         requestLayout(); invalidate()
     }
 
-    private fun keyHeight() = num("h", 48) * dp
+    private fun rowHeight(row: List<Key>): Float {
+        val h = num("h", 48) * dp
+        return when (row.first().label) {
+            "Tools" -> 36 * dp
+            "1" -> if (layer == 0 && !dev) h * 0.82f else h
+            "Compact", "English", "Numbers", "Paste", "Start" -> 36 * dp
+            else -> if (row.size == 3 && row.all { it.weight == 1f }) 36 * dp else h
+        }
+    }
+
+    private fun handle() = if (floating()) 28 * dp else 0f
+    private fun total() = rows.fold(handle() * 2) { sum, row -> sum + rowHeight(row) }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        val height = rows.size * keyHeight() + num("y", 0) * dp
-        setMeasuredDimension(MeasureSpec.getSize(widthSpec), height.toInt())
+        val lift = if (floating()) num("y", 0) else 0
+        setMeasuredDimension(MeasureSpec.getSize(widthSpec), (total() + lift).toInt())
     }
 
     private fun place() {
-        val total = width * num("w", 100) / 100f
-        val left = (width - total) * num("x", 50) / 100f
-        rows.forEachIndexed { r, row ->
-            val unit = total / maxOf(10f, row.sumOf { it.weight.toDouble() }.toFloat())
-            var x = left + (total - unit * row.sumOf { it.weight.toDouble() }.toFloat()) / 2
+        val wide = if (floating()) width * num("w", 92) / 100f else width.toFloat()
+        val left = (width - wide) * num("x", 50) / 100f
+        panel.set(left, 0f, left + wide, total())
+        var y = handle()
+        for (row in rows) {
+            val sum = row.sumOf { it.weight.toDouble() }.toFloat()
+            val inset = if (row.size == 9 && row[0].label.equals("a", true)) wide * 0.05f else 0f
+            val unit = (wide - inset * 2) / sum
+            var x = left + inset
             for (k in row) {
-                k.box.set(x, r * keyHeight(), x + unit * k.weight, (r + 1) * keyHeight())
+                k.box.set(x, y, x + unit * k.weight, y + rowHeight(row))
                 x += unit * k.weight
             }
+            y += rowHeight(row)
         }
     }
 
     override fun onDraw(canvas: Canvas) {
         place()
-        canvas.drawColor(Color.rgb(20, 20, 22))
+        paint.style = Paint.Style.FILL
+        paint.color = cBg
+        canvas.drawRoundRect(panel, handle() / 2, handle() / 2, paint)
+        if (floating()) {
+            paint.color = cText; paint.textSize = 12 * dp
+            canvas.drawText("━━━", panel.centerX(), 18 * dp, paint)
+            canvas.drawText("Reset", panel.left + 30 * dp, 18 * dp, paint)
+            canvas.drawText("Dock", panel.right - 30 * dp, 18 * dp, paint)
+            canvas.drawText("◢", panel.right - 14 * dp, panel.bottom - 8 * dp, paint)
+        }
         for (k in rows.flatten()) {
+            val accent = k.on || k === down
             paint.style = Paint.Style.FILL
-            paint.color = if (k === down) Color.rgb(230, 126, 34) else Color.rgb(48, 48, 52)
-            canvas.drawRoundRect(k.box.left + 2 * dp, k.box.top + 3 * dp, k.box.right - 2 * dp,
-                k.box.bottom - 3 * dp, 7 * dp, 7 * dp, paint)
-            paint.color = Color.WHITE
-            paint.textSize = (if (k.label.length > 1) 13 else 21) * dp
+            paint.color = if (accent) cAccent else if (k.label.length > 1 || k.label == "⌫") cTint else cKey
+            canvas.drawRoundRect(k.box.left + 2.5f * dp, k.box.top + 3 * dp, k.box.right - 2.5f * dp,
+                k.box.bottom - 3 * dp, 9 * dp, 9 * dp, paint)
+            paint.color = if (accent) Color.WHITE else cText
+            paint.textSize = (if (k.label.length > 1) 12 else 18) * dp
             canvas.drawText(k.label, k.box.centerX(), k.box.centerY() - (paint.ascent() + paint.descent()) / 2, paint)
         }
         if (dragged && path.size > 1) {
-            paint.color = Color.rgb(230, 126, 34); paint.style = Paint.Style.STROKE; paint.strokeWidth = 5 * dp
+            paint.color = cAccent; paint.style = Paint.Style.STROKE; paint.strokeWidth = 5 * dp
             val line = Path().apply { moveTo(path[0].x, path[0].y); path.drop(1).forEach { lineTo(it.x, it.y) } }
             canvas.drawPath(line, paint)
         }
@@ -173,9 +237,16 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
 
     private fun press(x: Float, y: Float) {
         down = rows.flatten().firstOrNull { it.box.contains(x, y) }
-        startX = x; startY = y; lastX = x; dragged = false
+        startX = x; startY = y; lastX = x; lastY = y; dragged = false; grab = 0
+        if (floating() && panel.contains(x, y)) {
+            if (y < handle()) {
+                if (x < panel.left + 60 * dp) { store.edit().remove("x").remove("y").remove("w").apply(); build() }
+                else if (x > panel.right - 60 * dp) flip("float")
+                else grab = 1
+            } else if (y > panel.bottom - handle() && x > panel.right - 40 * dp) grab = 2
+        }
         path.clear(); path.add(PointF(x, y))
-        if (down != null) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (down != null && on("haptics")) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         if (down?.label == "⌫") postDelayed(repeat, 380)
     }
 
@@ -185,7 +256,7 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
         down = null
         when {
             !dragged -> k.run()
-            k.label == "⌫" && startX - lastX > 36 * dp -> ime.deleteWord()
+            k.label == "⌫" && on("swipeDelete") && startX - lastX > 36 * dp -> ime.deleteWord()
             isLetter(k) -> swipeWord()
         }
         dragged = false
@@ -207,9 +278,10 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
     }
 
     private fun move(x: Float, y: Float) {
+        if (grab != 0) { drag(x, y); return }
         val k = down ?: return
         val far = hypot(x - startX, y - startY) > 18 * dp
-        if (k.label == "space") {
+        if ((k.label == "English" || k.label == "Kiswahili")) {
             val step = 12 * dp
             while (abs(x - lastX) >= step) {
                 val right = x > lastX
@@ -222,13 +294,28 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
         lastX = x
         if (k.label == "⌫") {
             if (far) { removeCallbacks(repeat); dragged = true }
-        } else if (isLetter(k) && !secret && !ctrl && store.getBoolean("swipe", true)) {
+        } else if (isLetter(k) && !secret && !ctrl && on("swipe")) {
             if (far) dragged = true
             path.add(PointF(x, y))
         }
     }
 
-    private fun resample(p: List<PointF>, n: Int = 24): List<PointF> {
+    private fun drag(x: Float, y: Float) {
+        val dx = x - lastX
+        if (grab == 1) {
+            val spare = width - panel.width()
+            if (spare > 1) store.edit().putInt("x", (num("x", 50) + dx * 100 / spare).toInt().coerceIn(0, 100)).apply()
+            val limit = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+            store.edit().putInt("y", (num("y", 0) - (y - startY)).toInt().coerceIn(0, limit)).apply()
+        } else {
+            store.edit().putInt("w", (num("w", 92) + dx * 100 / width).toInt().coerceIn(75, 100))
+                .putInt("h", (num("h", 48) - ((y - startY) / dp / 4).toInt()).coerceIn(44, 64)).apply()
+        }
+        lastX = x; lastY = y
+        requestLayout(); invalidate()
+    }
+
+    private fun resample(p: List<PointF>, n: Int = 16): List<PointF> {
         val at = FloatArray(p.size)
         for (i in 1 until p.size) at[i] = at[i - 1] + hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y)
         var j = 1
@@ -247,15 +334,22 @@ class KeyboardView(private val ime: KeyboardService) : View(ime) {
         val unit = width * num("w", 100) / 1000f
         fun gap(a: PointF, b: PointF) = hypot(a.x - b.x, a.y - b.y) / unit
         val swipe = resample(path)
-        val words = (ime.learned() + WORDS).distinct()
+        val words = (ime.learned() + ime.words()).distinct()
+        fun length(p: List<PointF>) = (1 until p.size).sumOf { gap(p[it - 1], p[it]).toDouble() }
+        val drawn = length(path)
         val best = words.mapIndexedNotNull { rank, word ->
-            val points = word.mapNotNull { centers[it] }
-            if (points.size < 2 || gap(points.first(), swipe.first()) > 1.3f ||
-                gap(points.last(), swipe.last()) > 1.3f) return@mapIndexedNotNull null
+            val points = word.lowercase().mapNotNull { centers[it] }
+            if (points.size < 2) return@mapIndexedNotNull null
+            val ends = gap(points.first(), path.first()) + gap(points.last(), path.last())
+            if (gap(points.first(), path.first()) > 1.45f || gap(points.last(), path.last()) > 1.45f)
+                return@mapIndexedNotNull null
             val shape = resample(points)
             val miss = swipe.indices.sumOf { gap(swipe[it], shape[it]).toDouble() } / swipe.size
-            word to miss - 0.25 * (1 - rank.toDouble() / words.size)
-        }.filter { it.second < 1.6 }.sortedBy { it.second }.take(3).map { it.first }
+            val cover = points.sumOf { p -> path.minOf { gap(p, it) }.toDouble() } / points.size
+            val ratio = kotlin.math.abs(length(points) - drawn) / maxOf(length(points), drawn, 1.0)
+            val bonus = 0.28 * (1 - rank.toDouble() / words.size)
+            word to miss * 1.35 + cover * 1.15 + ratio * 0.9 + ends * 0.35 - bonus
+        }.sortedBy { it.second }.take(3).map { it.first }
         if (best.isEmpty()) return
         fun cased(w: String) = when (shift) { 2 -> w.uppercase(); 1 -> w.replaceFirstChar { it.uppercase() }; else -> w }
         val first = cased(best[0])

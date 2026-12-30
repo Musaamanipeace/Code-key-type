@@ -14,6 +14,12 @@ jobs:
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
+      - name: Get Panga word packs
+        run: |
+          mkdir -p app/src/main/assets
+          for l in en sw; do
+            curl -fL -o app/src/main/assets/$l.json https://raw.githubusercontent.com/Musaamanipeace/panga-app/main/src/wheel/data/$l.json
+          done
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
